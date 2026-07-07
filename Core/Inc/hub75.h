@@ -62,6 +62,8 @@ void hub75_set_brightness(uint8_t level);
 /**
  * @brief  主循环中重复调用（目前为空操作）
  */
+/** 直接设置 OE 延时周期数（用于 FRC 帧权重控制） */
+void hub75_set_oe_cycles(uint16_t cycles);
 void hub75_refresh(void);
 
 /**

@@ -93,10 +93,9 @@ static void prepare_shift_data(uint8_t row) {
 }
 
 /* 移出 128 列 — 数据先稳定 → CLK↑ 采样 → CLK↓。
- * x=127 先移（去远端=最右列），x=0 后移（留近端=最左列）。
- * 如果面板左右反了，把循环改成 x=0 → x<128。 */
+ * x=0 先移（去远端），x=127 后移（留近端）。 */
 static void shift_out_data(void) {
-    for (int x = HUB75_WIDTH - 1; x >= 0; x--) {
+    for (int x = 0; x < HUB75_WIDTH; x++) {
         GPIOA->BSRR = porta_bsrr[x];      /* PORTA data */
         GPIOB->BSRR = portb_bsrr[x];      /* PORTB B2  data (no CLK) */
         __NOP();                           /* setup time ~14ns */
@@ -166,6 +165,10 @@ void hub75_clear(void) {
 void hub75_set_brightness(uint8_t level) {
     brightness   = level;
     oe_on_cycles = (uint16_t)(((uint32_t)OE_MAX_CYCLES * level) / 255);
+}
+
+void hub75_set_oe_cycles(uint16_t cycles) {
+    oe_on_cycles = cycles;
 }
 
 void hub75_write_fb(const uint8_t src[HUB75_HEIGHT][HUB75_ROW_BYTES]) {

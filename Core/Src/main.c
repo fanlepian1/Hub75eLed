@@ -2,7 +2,11 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Main program body — HUB75 128×64 LED Matrix
+  * @brief          : HUB75 128×64 LED Matrix — 串口二进制帧接收
+  *
+  * 协议（与 scripts/play.py 配合）：
+  *   4B sync (DE AD BE EF) + 2B len (LE) + N B data
+  *   mono: N=1024  RGB: N=3072
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -10,66 +14,119 @@
 #include "main.h"
 #include "hub75.h"
 
-/* Private variables ---------------------------------------------------------*/
 RTC_HandleTypeDef hrtc;
 UART_HandleTypeDef huart1;
 
-/* Private function prototypes -----------------------------------------------*/
+/* ── 串口二进制帧接收（状态机）──────────────────── */
+#define BIN_MAX_DATA    3072
+
+static uint8_t  bin_buf[BIN_MAX_DATA];
+static uint16_t bin_idx;            /* 当前接收到的数据字节数 */
+static uint16_t bin_len;            /* 期望帧长度 (1024 or 3072) */
+static uint8_t  sync_state;        /* 同步状态 0..5 */
+static volatile uint8_t frame_ready;
+
+enum {
+    SYNC_B0 = 0,  /* 等 0xDE */
+    SYNC_B1,      /* 等 0xAD */
+    SYNC_B2,      /* 等 0xBE */
+    SYNC_B3,      /* 等 0xEF */
+    SYNC_LEN_LO,  /* 长度低字节 */
+    SYNC_LEN_HI,  /* 长度高字节 */
+    SYNC_DATA,    /* 收数据 */
+};
+
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_RTC_Init(void);
 static void MX_USART1_UART_Init(void);
 
-/**
-  * @brief  绘制 8 色测试条纹
-  *         每个色条 16 列宽：红 绿 蓝 黄 青 洋红 白 黑
-  */
-static void draw_test_pattern(void) {
-    hub75_clear();
-    for (int y = 0; y < HUB75_HEIGHT; y++) {
-        for (int cx = 0; cx < 8; cx++) {
-            int x0 = cx * 16;
-            int x1 = x0 + 16;
-            for (int x = x0; x < x1; x++) {
-                switch (cx) {
-                case 0: hub75_set_pixel(x, y, 1, 0, 0); break; /* 红   */
-                case 1: hub75_set_pixel(x, y, 0, 1, 0); break; /* 绿   */
-                case 2: hub75_set_pixel(x, y, 0, 0, 1); break; /* 蓝   */
-                case 3: hub75_set_pixel(x, y, 1, 1, 0); break; /* 黄   */
-                case 4: hub75_set_pixel(x, y, 0, 1, 1); break; /* 青   */
-                case 5: hub75_set_pixel(x, y, 1, 0, 1); break; /* 洋红 */
-                case 6: hub75_set_pixel(x, y, 1, 1, 1); break; /* 白   */
-                case 7: /* 黑 — already cleared */      break;
-                }
-            }
+/* ── USART1 ISR（二进制协议状态机）───────────────── */
+
+void USART1_IRQHandler(void) {
+    if (!(USART1->SR & USART_SR_RXNE)) {
+        if (USART1->SR & (USART_SR_ORE | USART_SR_FE | USART_SR_NE | USART_SR_PE)) {
+            (void)USART1->DR;
+            USART1->SR = 0;
         }
+        return;
+    }
+    uint8_t b = (uint8_t)USART1->DR;
+
+    switch (sync_state) {
+    case SYNC_B0: if (b == 0xDE) sync_state = SYNC_B1; break;
+    case SYNC_B1: sync_state = (b == 0xAD) ? SYNC_B2 : (b == 0xDE) ? SYNC_B1 : SYNC_B0; break;
+    case SYNC_B2: sync_state = (b == 0xBE) ? SYNC_B3 : (b == 0xDE) ? SYNC_B1 : SYNC_B0; break;
+    case SYNC_B3:
+        if (b == 0xEF) { sync_state = SYNC_LEN_LO; }
+        else { sync_state = (b == 0xDE) ? SYNC_B1 : SYNC_B0; }
+        break;
+    case SYNC_LEN_LO:
+        bin_len   = b;
+        sync_state = SYNC_LEN_HI;
+        break;
+    case SYNC_LEN_HI:
+        bin_len  |= ((uint16_t)b << 8);
+        bin_idx   = 0;
+        if (bin_len > 0 && bin_len <= BIN_MAX_DATA) {
+            sync_state = SYNC_DATA;
+        } else {
+            sync_state = SYNC_B0;  /* invalid length, restart */
+        }
+        break;
+    case SYNC_DATA:
+        bin_buf[bin_idx++] = b;
+        if (bin_idx >= bin_len) {
+            frame_ready = 1;
+            sync_state  = SYNC_B0;
+        }
+        break;
+    }
+
+    if (USART1->SR & (USART_SR_ORE | USART_SR_FE | USART_SR_NE | USART_SR_PE)) {
+        (void)USART1->DR;
+        USART1->SR = 0;
     }
 }
 
-/**
-  * @brief  The application entry point.
-  */
+/* ── main ────────────────────────────────────────── */
+
 int main(void) {
     HAL_Init();
     SystemClock_Config();
     MX_GPIO_Init();
     MX_RTC_Init();
-    /* UART 仅初始化硬件（TX/RX 引脚），不使能中断。
-     * 后续需要视频流时取消注释 USART1_IRQHandler 即可。 */
     MX_USART1_UART_Init();
 
-    hub75_init();
-    hub75_set_brightness(200);   /* ~35% 占空比，清晰可见 */
+    USART1->CR1 |= USART_CR1_RXNEIE;
+    NVIC_SetPriority(USART1_IRQn, 6);
+    NVIC_EnableIRQ(USART1_IRQn);
 
-    draw_test_pattern();
+    hub75_init();
+    hub75_set_brightness(150);
 
     while (1) {
-        /* 主循环空闲 — 显示由 TIM2 ISR 驱动 */
+        if (frame_ready) {
+            frame_ready = 0;
+
+            if (bin_len == 1024) {
+                /* 单通道 → 写 R=G=B（白色） */
+                hub75_write_fb((const uint8_t(*)[HUB75_ROW_BYTES])bin_buf);
+            } else if (bin_len == 3072) {
+                /* RGB: R[0..1023] G[1024..2047] B[2048..3071] */
+                hub75_write_fb_rgb(
+                    (const uint8_t(*)[HUB75_ROW_BYTES])&bin_buf[0],
+                    (const uint8_t(*)[HUB75_ROW_BYTES])&bin_buf[1024],
+                    (const uint8_t(*)[HUB75_ROW_BYTES])&bin_buf[2048]
+                );
+            }
+            /* unknown length → discard */
+        }
     }
 }
 
 /* ================================================================
- * 以下为 CubeMX 生成的初始化代码
+ * CubeMX 生成
  * ================================================================ */
 
 void SystemClock_Config(void) {
@@ -94,7 +151,6 @@ void SystemClock_Config(void) {
     RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
     RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
     RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
-
     if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
         Error_Handler();
 
