@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""
+screen_cast.py — 实时采集电脑屏幕，投送到 STM32 HUB75 LED 矩阵 (RGB)
+
+协议：4B 同步头 + R[1024B] + G[1024B] + B[1024B] = 3076B/帧
+每个像素 RGB 各 1bit → 8 色
+
+依赖：pip install opencv-python pyserial numpy pillow mss
+"""
+
+import cv2
+import serial
+import numpy as np
+import time
+import argparse
+
+try:
+    import mss
+    USE_MSS = True
+except ImportError:
+    USE_MSS = False
+    from PIL import ImageGrab
+
+# ─── 常量 ────────────────────────────────────────────
+WIDTH      = 128
+HEIGHT     = 64
+ROW_BYTES  = WIDTH // 8
+CH_SIZE    = HEIGHT * ROW_BYTES     # 1024
+FRAME_SIZE = CH_SIZE * 3            # 3072
+SYNC_MSB   = bytes([0xDE, 0xAD, 0xBE, 0xEF])
+SYNC_LSB   = bytes([0xDE, 0xAD, 0xBE, 0xEE])
+
+
+def pack_channel(binary):
+    """64×128 二值数组 → 1024 字节位图"""
+    bitmap = bytearray(CH_SIZE)
+    for y in range(HEIGHT):
+        for x in range(0, WIDTH, 8):
+            byte_val = 0
+            for bit in range(8):
+                if binary[y, x + bit]:
+                    byte_val |= (1 << (7 - bit))
+            bitmap[y * ROW_BYTES + x // 8] = byte_val
+    return bitmap
+
+
+def frame_to_frc(bgr):
+    """FRC 2-bit: (msb, lsb) 各 3072B, Floyd-Steinberg 抖动 → 64 色"""
+    resized = cv2.resize(bgr, (WIDTH, HEIGHT), interpolation=cv2.INTER_AREA)
+    img = resized.astype(np.float32)
+    msb = [np.zeros((HEIGHT, WIDTH), dtype=np.uint8) for _ in range(3)]
+    lsb = [np.zeros((HEIGHT, WIDTH), dtype=np.uint8) for _ in range(3)]
+    for y in range(HEIGHT):
+        for x in range(WIDTH):
+            old = img[y, x].copy()
+            q = np.clip(np.round(old/85.0)*85.0, 0, 255)
+            img[y, x] = q
+            for c in range(3):
+                v = int(q[c]/85.0)
+                msb[c][y, x] = (v>>1)&1; lsb[c][y, x] = v&1
+            err = old - q
+            if x+1<WIDTH: img[y,x+1]+=err*7/16
+            if y+1<HEIGHT:
+                if x>0: img[y+1,x-1]+=err*3/16
+                img[y+1,x]+=err*5/16
+                if x+1<WIDTH: img[y+1,x+1]+=err*1/16
+    m = pack_channel(msb[2])+pack_channel(msb[1])+pack_channel(msb[0])
+    l = pack_channel(lsb[2])+pack_channel(lsb[1])+pack_channel(lsb[0])
+    return m, l
+
+
+def main():
+    parser = argparse.ArgumentParser(description='屏幕投送到 LED 矩阵 (RGB)')
+    parser.add_argument('port', help='串口 (如 COM3)')
+    parser.add_argument('--baud', type=int, default=921600)
+    parser.add_argument('--fps', type=float, default=15,
+                        help='目标帧率 (默认 15)')
+    parser.add_argument('--monitor', type=int, default=0,
+                        help='显示器编号 (mss 模式, 默认 0=主屏)')
+    args = parser.parse_args()
+
+    # 串口
+    ser = serial.Serial(args.port, args.baud, timeout=1)
+    print(f"🔌 串口: {args.port} @ {args.baud} baud")
+
+    # 屏幕捕获
+    if USE_MSS:
+        sct = mss.mss()
+        monitor = sct.monitors[args.monitor + 1]  # mss monitors[0] 是全虚拟屏
+        print(f"🖥️  屏幕捕获: mss ({monitor['width']}×{monitor['height']})")
+    else:
+        print("🖥️  屏幕捕获: PIL.ImageGrab (全屏)")
+
+    frame_interval = 1.0 / args.fps
+    tx_time = (FRAME_SIZE + 4) * 10 / args.baud
+    print(f"⏱️  目标: {args.fps} fps, "
+          f"传输 {tx_time*1000:.0f}ms, "
+          f"空闲 {(frame_interval - tx_time)*1000:.0f}ms")
+    print("▶️  开始投屏... (Ctrl+C 停止)")
+
+    frames_sent = 0
+    start_time = time.time()
+
+    try:
+        while True:
+            t0 = time.perf_counter()
+
+            # 截屏
+            if USE_MSS:
+                img = sct.grab(monitor)
+                frame = np.array(img, dtype=np.uint8)
+                frame = frame[:, :, :3]  # BGRA → BGR
+            else:
+                img = ImageGrab.grab(all_screens=True)
+                frame = np.array(img, dtype=np.uint8)
+                frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+
+            t_cap = time.perf_counter() - t0
+
+            msb, lsb = frame_to_frc(frame)
+            ser.write(SYNC_LSB)
+            ser.write(lsb)
+            ser.write(SYNC_MSB)
+            ser.write(msb)
+
+            frames_sent += 1
+
+            # 帧率控制
+            elapsed = time.time() - start_time
+            expected = frames_sent * frame_interval
+            sleep_time = expected - elapsed
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+
+            total = time.perf_counter() - t0
+            print(f"\r  帧 #{frames_sent:5d}  "
+                  f"截屏 {t_cap*1000:4.1f}ms  "
+                  f"总 {total*1000:5.1f}ms  "
+                  f"~{1.0/max(total, 0.001):.1f}fps", end='')
+
+    except KeyboardInterrupt:
+        print("\n⏹️  用户中断")
+
+    finally:
+        ser.close()
+        elapsed = time.time() - start_time
+        print(f"\n📊 统计: {frames_sent} 帧 / {elapsed:.1f}s "
+              f"= {frames_sent/elapsed:.1f} fps 平均")
+
+
+if __name__ == '__main__':
+    main()
