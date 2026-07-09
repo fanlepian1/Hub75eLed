@@ -1,0 +1,54 @@
+name: Build Firmware
+
+on:
+  push:
+    branches: [master, main]
+    paths-ignore:
+      - '**.md'
+      - 'doc/**'
+      - 'scripts/**'
+      - '.idea/**'
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:      # 手动触发
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        build-type: [Debug, Release]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ARM GCC Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc-arm-none-eabi
+          arm-none-eabi-gcc --version
+
+      - name: Configure (CMake)
+        run: |
+          cmake --preset ${{ matrix.build-type }}
+
+      - name: Build
+        run: |
+          cmake --build --preset ${{ matrix.build-type }} -j$(nproc)
+
+      - name: Print size
+        run: |
+          arm-none-eabi-size build/${{ matrix.build-type }}/Hub75eLed.elf
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hub75eLed_${{ matrix.build-type }}
+          path: |
+            build/${{ matrix.build-type }}/Hub75eLed.elf
+            build/${{ matrix.build-type }}/Hub75eLed.hex
+            build/${{ matrix.build-type }}/Hub75eLed.bin
+            build/${{ matrix.build-type }}/Hub75eLed.map
+          if-no-files-found: error
