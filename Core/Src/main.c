@@ -2,11 +2,15 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : HUB75 128×64 LED Matrix — 串口二进制帧接收
+  * @brief          : HUB75 128×64 LED Matrix — DMA 串口接收
   *
   * 协议（与 scripts/play.py 配合）：
-  *   4B sync (DE AD BE EF) + 2B len (LE) + N B data
-  *   mono: N=1024  RGB: N=3072
+  *   4B sync (DE AD BE EF) + 2B len (LE) + NB data
+  *
+  * DMA 两阶段接收：
+  *   阶段0: 收 6B 包头 → 提取长度 → 切换到阶段1
+  *   阶段1: 收 len 字节数据 → frame_ready → 回到阶段0
+  *   整个过程中 CPU 不参与逐字节搬运
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -17,75 +21,59 @@
 RTC_HandleTypeDef hrtc;
 UART_HandleTypeDef huart1;
 
-/* ── 串口二进制帧接收（状态机）──────────────────── */
-#define BIN_MAX_DATA    3072
+/* ── DMA 帧接收 ──────────────────────────────────── */
+#define HDR_LEN    6                /* sync(4) + len(2) */
+#define MAX_DATA   3072
 
-static uint8_t  bin_buf[BIN_MAX_DATA];
-static uint16_t bin_idx;            /* 当前接收到的数据字节数 */
-static uint16_t bin_len;            /* 期望帧长度 (1024 or 3072) */
-static uint8_t  sync_state;        /* 同步状态 0..5 */
+static uint8_t  dma_buf[MAX_DATA];  /* 复用：先收头(前6B)，再收数据 */
+static volatile uint8_t dma_phase;  /* 0=收头, 1=收数据 */
 static volatile uint8_t frame_ready;
-
-enum {
-    SYNC_B0 = 0,  /* 等 0xDE */
-    SYNC_B1,      /* 等 0xAD */
-    SYNC_B2,      /* 等 0xBE */
-    SYNC_B3,      /* 等 0xEF */
-    SYNC_LEN_LO,  /* 长度低字节 */
-    SYNC_LEN_HI,  /* 长度高字节 */
-    SYNC_DATA,    /* 收数据 */
-};
+static uint16_t frame_len;
 
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_RTC_Init(void);
 static void MX_USART1_UART_Init(void);
+static void MX_DMA_Init(void);
 
-/* ── USART1 ISR（二进制协议状态机）───────────────── */
+/* ── DMA1 Channel5 ISR（USART1_RX）───────────────── */
 
-void USART1_IRQHandler(void) {
-    if (!(USART1->SR & USART_SR_RXNE)) {
-        if (USART1->SR & (USART_SR_ORE | USART_SR_FE | USART_SR_NE | USART_SR_PE)) {
-            (void)USART1->DR;
-            USART1->SR = 0;
+void DMA1_Channel5_IRQHandler(void) {
+    if (!(DMA1->ISR & DMA_ISR_TCIF5)) return;
+
+    DMA1->IFCR = DMA_IFCR_CTCIF5;          /* 清传输完成标志 */
+    DMA1_Channel5->CCR &= ~DMA_CCR_EN;      /* 暂停 DMA */
+
+    if (dma_phase == 0) {
+        /* ── 阶段0: 刚收完 6 字节包头 ────────────── */
+        if (dma_buf[0] == 0xDE && dma_buf[1] == 0xAD &&
+            dma_buf[2] == 0xBE && dma_buf[3] == 0xEF) {
+
+            frame_len = dma_buf[4] | ((uint16_t)dma_buf[5] << 8);
+
+            if (frame_len > 0 && frame_len <= MAX_DATA) {
+                DMA1_Channel5->CMAR  = (uint32_t)dma_buf;
+                DMA1_Channel5->CNDTR = frame_len;
+                DMA1_Channel5->CCR  |= DMA_CCR_EN;
+                dma_phase = 1;
+                return;
+            }
         }
-        return;
-    }
-    uint8_t b = (uint8_t)USART1->DR;
-
-    switch (sync_state) {
-    case SYNC_B0: if (b == 0xDE) sync_state = SYNC_B1; break;
-    case SYNC_B1: sync_state = (b == 0xAD) ? SYNC_B2 : (b == 0xDE) ? SYNC_B1 : SYNC_B0; break;
-    case SYNC_B2: sync_state = (b == 0xBE) ? SYNC_B3 : (b == 0xDE) ? SYNC_B1 : SYNC_B0; break;
-    case SYNC_B3:
-        if (b == 0xEF) { sync_state = SYNC_LEN_LO; }
-        else { sync_state = (b == 0xDE) ? SYNC_B1 : SYNC_B0; }
-        break;
-    case SYNC_LEN_LO:
-        bin_len   = b;
-        sync_state = SYNC_LEN_HI;
-        break;
-    case SYNC_LEN_HI:
-        bin_len  |= ((uint16_t)b << 8);
-        bin_idx   = 0;
-        if (bin_len > 0 && bin_len <= BIN_MAX_DATA) {
-            sync_state = SYNC_DATA;
-        } else {
-            sync_state = SYNC_B0;  /* invalid length, restart */
-        }
-        break;
-    case SYNC_DATA:
-        bin_buf[bin_idx++] = b;
-        if (bin_idx >= bin_len) {
-            frame_ready = 1;
-            sync_state  = SYNC_B0;
-        }
-        break;
-    }
-
-    if (USART1->SR & (USART_SR_ORE | USART_SR_FE | USART_SR_NE | USART_SR_PE)) {
-        (void)USART1->DR;
-        USART1->SR = 0;
+        /* 同步头不对 → 重收 6 字节（错位 1 字节的对齐后面补） */
+        /* 实际上这里做简单回退：重新收 6B。若数据流中有假 sync，
+           下一帧会因 sync 校验失败自动丢弃。 */
+        DMA1_Channel5->CMAR  = (uint32_t)dma_buf;
+        DMA1_Channel5->CNDTR = HDR_LEN;
+        DMA1_Channel5->CCR  |= DMA_CCR_EN;
+        dma_phase = 0;
+    } else {
+        /* ── 阶段1: 收完 frame_len 字节数据 ──────── */
+        frame_ready = 1;
+        dma_phase   = 0;
+        /* 启动下一帧头接收 */
+        DMA1_Channel5->CMAR  = (uint32_t)dma_buf;
+        DMA1_Channel5->CNDTR = HDR_LEN;
+        DMA1_Channel5->CCR  |= DMA_CCR_EN;
     }
 }
 
@@ -97,10 +85,7 @@ int main(void) {
     MX_GPIO_Init();
     MX_RTC_Init();
     MX_USART1_UART_Init();
-
-    USART1->CR1 |= USART_CR1_RXNEIE;
-    NVIC_SetPriority(USART1_IRQn, 6);
-    NVIC_EnableIRQ(USART1_IRQn);
+    MX_DMA_Init();
 
     hub75_init();
     hub75_set_brightness(150);
@@ -109,25 +94,49 @@ int main(void) {
         if (frame_ready) {
             frame_ready = 0;
 
-            if (bin_len == 1024) {
-                /* 单通道 → 写 R=G=B（白色） */
-                hub75_write_fb((const uint8_t(*)[HUB75_ROW_BYTES])bin_buf);
-            } else if (bin_len == 3072) {
-                /* RGB: R[0..1023] G[1024..2047] B[2048..3071] */
+            if (frame_len == 1024) {
+                hub75_write_fb((const uint8_t(*)[HUB75_ROW_BYTES])dma_buf);
+            } else if (frame_len == 3072) {
                 hub75_write_fb_rgb(
-                    (const uint8_t(*)[HUB75_ROW_BYTES])&bin_buf[0],
-                    (const uint8_t(*)[HUB75_ROW_BYTES])&bin_buf[1024],
-                    (const uint8_t(*)[HUB75_ROW_BYTES])&bin_buf[2048]
+                    (const uint8_t(*)[HUB75_ROW_BYTES])&dma_buf[0],
+                    (const uint8_t(*)[HUB75_ROW_BYTES])&dma_buf[1024],
+                    (const uint8_t(*)[HUB75_ROW_BYTES])&dma_buf[2048]
                 );
             }
-            /* unknown length → discard */
         }
     }
 }
 
 /* ================================================================
- * CubeMX 生成
+ * CubeMX 生成 + DMA 初始化
  * ================================================================ */
+
+static void MX_DMA_Init(void) {
+    /* 使能 DMA1 时钟 */
+    RCC->AHBENR |= RCC_AHBENR_DMA1EN;
+
+    /* ── DMA1 Channel5: USART1_RX ─────────────────
+     * 外设→内存, 8bit, 普通模式(非循环), 内存自增 */
+    DMA1_Channel5->CCR  = 0;
+    DMA1_Channel5->CPAR = (uint32_t)&USART1->DR;   /* 外设地址 */
+    DMA1_Channel5->CMAR = (uint32_t)dma_buf;        /* 内存地址 */
+    DMA1_Channel5->CNDTR = HDR_LEN;                  /* 先收 6B 头 */
+    DMA1_Channel5->CCR  = DMA_CCR_MINC              /* 内存自增 */
+                        | DMA_CCR_TCIE              /* 传输完成中断 */
+                        | DMA_CCR_PL_0;             /* 中优先级 */
+
+    /* NVIC */
+    NVIC_SetPriority(DMA1_Channel5_IRQn, 6);
+    NVIC_EnableIRQ(DMA1_Channel5_IRQn);
+
+    /* 使能 USART1 DMA 接收 */
+    USART1->CR3 |= USART_CR3_DMAR;
+
+    /* 启动 DMA */
+    DMA1_Channel5->CCR |= DMA_CCR_EN;
+}
+
+/* ── 以下 CubeMX 生成 ────────────────────────────── */
 
 void SystemClock_Config(void) {
     RCC_OscInitTypeDef RCC_OscInitStruct = {0};
