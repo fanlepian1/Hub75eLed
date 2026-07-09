@@ -114,10 +114,8 @@ def main():
     parser = argparse.ArgumentParser(
         description='屏幕投送 → STM32 HUB75 LED 矩阵')
     parser.add_argument('port', help='串口 (如 COM3)')
-    parser.add_argument('--mono', action='store_true', default=True,
-                        help='单通道黑白 (默认, 1024B/帧)')
-    parser.add_argument('--rgb', action='store_true',
-                        help='RGB 三通道 (3072B/帧)')
+    parser.add_argument('--mono', action='store_true',
+                        help='单通道黑白 (更快); 默认 RGB 彩色')
     parser.add_argument('--fps', type=float, default=15.0,
                         help='目标帧率 (默认 15)')
     parser.add_argument('--baud', type=int, default=921600,
@@ -128,7 +126,7 @@ def main():
                         help='关闭抖动 (更快)')
     args = parser.parse_args()
 
-    is_mono = not args.rgb
+    is_mono = args.mono  # 默认 RGB
 
     # ── 串口 ──────────────────────────────────────
     ser = serial.Serial(args.port, args.baud, timeout=1)
